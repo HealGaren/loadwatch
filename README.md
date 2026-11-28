@@ -8,7 +8,9 @@
 | 폴더 | 상태 | 형태 |
 |---|---|---|
 | [`macos/`](macos/README.md) | 사용 중 | 메뉴바 앱(Swift) + 작업 슬롯 `slot`(Python) |
-| `windows/` | 예정 | 트레이 앱 |
+| [`windows/`](windows/README.md) | 사용 가능 | 트레이·오버레이(C#) + 상태 CLI, WSL pc-monitor 선택 연동 |
+
+Windows에서는 [휴대용 ZIP](https://github.com/HealGaren/loadwatch/releases/download/windows-v0.1.0/LoadWatch-Windows.zip)을 풀고 `LoadWatch.Tray.exe`를 실행한다.
 
 플랫폼마다 폴더 하나에 소스·빌드 스크립트·README 를 둔다. 빌드 산출물(`build/`)은 올리지 않는다.
 
