@@ -1,0 +1,16 @@
+{
+  "name": "STT · 디스코드봇",
+  "endpoint": "http://127.0.0.1:3010/api/overlay",
+  "dashboard": "http://127.0.0.1:3010/",
+  "readyLine": "state=ok",
+  "fields": [
+    { "key": "svc.stt.up", "label": "STT 서버", "onOff": true },
+    { "key": "svc.bot.up", "label": "디스코드봇", "onOff": true },
+    { "key": "stt.sessions", "label": "STT 세션", "unit": "개", "trackChanges": true },
+    { "key": "stt.max_sessions", "label": "최대 세션", "unit": "개" },
+    { "key": "stt.lag_p95_ms", "label": "지연 p95", "unit": " ms" },
+    { "key": "gpu.util", "label": "GPU", "unit": "%" },
+    { "key": "gpu.vram_pct", "label": "VRAM", "unit": "%" }
+  ],
+  "extraKeys": ["gpu.temp", "svc.stt.cpu", "svc.stt.mem_mb", "svc.bot.main_cpu", "svc.bot.tts.cpu"]
+}

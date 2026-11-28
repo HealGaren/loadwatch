@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 }
 Push-Location $PSScriptRoot
 try {
-    & $compiler /nologo /codepage:65001 /r:System.Web.Extensions.dll /out:build\checks.exe src\State.cs src\Sampler.cs src\PcMonitor.cs tests\Checks.cs
+    & $compiler /nologo /codepage:65001 /r:System.Web.Extensions.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /main:LoadWatch.Checks /out:build\checks.exe src\*.cs tests\Checks.cs
     if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed.' }
     & .\build\checks.exe
     if ($LASTEXITCODE -ne 0) { throw 'Checks failed.' }

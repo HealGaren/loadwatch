@@ -30,9 +30,10 @@ namespace LoadWatch
         const double GiB = 1073741824.0;
         readonly SafeWaitHandle memorySignal = CreateMemoryResourceNotification(0);
         readonly Stopwatch clock = Stopwatch.StartNew();
+        readonly ProcessTable table = new ProcessTable();
         readonly Queue<Interval> history = new Queue<Interval>();
         Dictionary<int, ProcessTime> previous = new Dictionary<int, ProcessTime>();
-        long lastIdle, lastTotal;
+        long lastIdle, lastTotal, lastWall;
         double lastTime;
         int lastLevel;
 
@@ -50,44 +51,40 @@ namespace LoadWatch
                 case "com.docker.backend": case "docker desktop": return "Docker";
                 case "emulator": case "qemu-system-x86_64": case "qemu-system-aarch64": return "Android 에뮬레이터";
                 case "msedge": case "chrome": case "firefox": case "brave": return "브라우저";
-                case "claude": case "codex": case "codex-cli": return "Claude · Codex";
                 case "node": case "bun": return "Node · Bun";
                 case "searchindexer": case "searchprotocolhost": case "searchfilterhost": return "검색 색인";
                 default: return name;
             }
         }
 
-        List<Group> Processes(double seconds)
+        internal List<Group> ByName { get; private set; }
+
+        List<Group> Processes(long capacity)
         {
             var groups = new Dictionary<string, Group>(StringComparer.OrdinalIgnoreCase);
             var current = new Dictionary<int, ProcessTime>();
-            foreach (var process in Process.GetProcesses())
-            using (process)
+            foreach (var process in table.Read())
             {
-                if (process.Id == 0) continue;
-                try
-                {
-                    string label = Label(process.ProcessName);
-                    long workingSet = process.WorkingSet64;
-                    Group group;
-                    if (!groups.TryGetValue(label, out group)) groups[label] = group = new Group { label = label };
-                    group.memoryGB += workingSet / GiB;
-                    group.processes++;
-                    var stamp = new ProcessTime { Start = process.StartTime.ToFileTimeUtc(), Cpu = process.TotalProcessorTime.Ticks };
-                    ProcessTime old;
-                    if (seconds > 0 && previous.TryGetValue(process.Id, out old) && stamp.Start == old.Start)
-                        group.cpu += Math.Max(0, stamp.Cpu - old.Cpu) / (double)TimeSpan.TicksPerSecond
-                            / seconds / Environment.ProcessorCount * 100;
-                    current[process.Id] = stamp;
-                }
-                catch (Win32Exception) { } // Protected processes still contribute to system-wide CPU.
-                catch (InvalidOperationException) { } // Process exited during the sample.
+                Group group;
+                if (!groups.TryGetValue(process.Name, out group))
+                    groups[process.Name] = group = new Group { label = process.Name };
+                group.memoryGB += process.Memory / GiB;
+                group.processes++;
+                ProcessTime old;
+                bool same = previous.TryGetValue(process.Pid, out old) && process.Start == old.Start;
+                if (capacity > 0 && process.Start > 0 && (same || process.Start >= lastWall))
+                    group.cpu += 100.0 * Math.Max(0, process.Cpu - (same ? old.Cpu : 0)) / capacity;
+                current[process.Pid] = new ProcessTime { Start = process.Start, Cpu = process.Cpu };
             }
             previous = current;
-            return groups.Values.OrderByDescending(g => g.cpu).ThenByDescending(g => g.memoryGB).ToList();
+            ByName = groups.Values.ToList();
+            return ByName.GroupBy(g => Label(g.label), StringComparer.OrdinalIgnoreCase)
+                .Select(set => new Group { label = set.Key, cpu = set.Sum(g => g.cpu),
+                    memoryGB = set.Sum(g => g.memoryGB), processes = set.Sum(g => g.processes) })
+                .OrderByDescending(g => g.cpu).ThenByDescending(g => g.memoryGB).ToList();
         }
 
-        internal Snapshot Next(bool useFeed)
+        internal Snapshot Next()
         {
             long idle, kernel, user;
             var memory = new MemoryInfo();
@@ -97,7 +94,9 @@ namespace LoadWatch
             double now = clock.Elapsed.TotalSeconds;
             double elapsed = now - lastTime;
             bool baseline = lastTotal == 0 || elapsed > 30 || total <= lastTotal;
-            var groups = Processes(baseline ? 0 : elapsed);
+            long wall = DateTime.UtcNow.ToFileTimeUtc();
+            var groups = Processes(baseline ? 0 : total - lastTotal);
+            lastWall = wall;
             double cpu = baseline ? 0 : Math.Max(0, Math.Min(100, 100.0 * (1 - (idle - lastIdle) / (double)(total - lastTotal))));
             double start = lastTime;
             lastIdle = idle;
@@ -109,30 +108,31 @@ namespace LoadWatch
                 return null;
             }
             history.Enqueue(new Interval { Start = start, End = now, Cpu = cpu });
-            double cutoff = now - 30;
+            double cutoff = now - 60;
             while (history.Peek().End <= cutoff) history.Dequeue();
-            double average = history.Sum(i => i.Cpu * (i.End - Math.Max(i.Start, cutoff))) /
-                (now - Math.Max(history.Peek().Start, cutoff));
-            double remainder = cpu - groups.Sum(g => g.cpu);
-            if (remainder >= 1)
-            {
-                groups.Add(new Group { label = "시스템·미집계", cpu = remainder });
-                groups = groups.OrderByDescending(g => g.cpu).ToList();
-            }
+            double average = AverageSince(now, now - 30);
+            double difference = now - history.Peek().Start >= 30 ? cpu - AverageSince(now, cutoff) : 0;
             bool low = false;
             if (!memorySignal.IsInvalid && !QueryMemoryResourceNotification(memorySignal, out low))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             var sample = new Snapshot {
                 updatedAt = DateTime.UtcNow.ToString("o"), cores = Environment.ProcessorCount,
-                cpuNow = cpu, cpu30s = average, groups = groups,
+                cpuNow = cpu, cpu30s = average, groups = groups, processSource = table.Source,
+                trend = difference > 10 ? "상승" : difference < -10 ? "하락" : "",
+                unattributedCpu = Math.Max(0, cpu - groups.Sum(g => g.cpu)),
                 memTotalGB = memory.total / GiB, memUsedGB = (memory.total - memory.available) / GiB
             };
             State.Grade(sample, lastLevel, low);
             lastLevel = sample.level;
-            sample.pcMonitor = useFeed ? PcMonitor.Read() : null;
             return sample;
         }
 
-        public void Dispose() { memorySignal.Dispose(); }
+        double AverageSince(double now, double cutoff)
+        {
+            return history.Sum(i => i.Cpu * Math.Max(0, i.End - Math.Max(i.Start, cutoff))) /
+                (now - Math.Max(history.Peek().Start, cutoff));
+        }
+
+        public void Dispose() { memorySignal.Dispose(); table.Dispose(); }
     }
 }

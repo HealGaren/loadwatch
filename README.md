@@ -1,16 +1,16 @@
 # LoadWatch
 
-내 컴퓨터의 부하를 원인별(빌드·시뮬·에뮬·세션 등)로 보여 주는 상주 앱.
-새 세션이나 빌드를 더 띄워도 되는지 한눈에 판단하는 게 목적이다.
+CPU와 메모리의 여유, 부하를 일으킨 작업, 최근 변화를 보여 주는 상주 앱.
+새 작업을 하나 더 시작해도 될지 메뉴바나 트레이에서 확인한다.
 
 ## 플랫폼
 
 | 폴더 | 상태 | 형태 |
 |---|---|---|
 | [`macos/`](macos/README.md) | 사용 중 | 메뉴바 앱(Swift) + 작업 슬롯 `slot`(Python) |
-| [`windows/`](windows/README.md) | 사용 가능 | 트레이·오버레이(C#) + 상태 CLI, WSL pc-monitor 선택 연동 |
+| [`windows/`](windows/README.md) | 사용 가능 | 트레이·오버레이(C#), 부하 분석과 CLI, 선택형 JSON 프로필 |
 
-Windows에서는 [휴대용 ZIP](https://github.com/HealGaren/loadwatch/releases/download/windows-v0.1.0/LoadWatch-Windows.zip)을 풀고 `LoadWatch.Tray.exe`를 실행한다.
+Windows에서는 [휴대용 ZIP](https://github.com/HealGaren/loadwatch/releases/download/windows-v0.2.0/LoadWatch-Windows.zip)을 풀고 `LoadWatch.Tray.exe`를 실행한다.
 
 플랫폼마다 폴더 하나에 소스·빌드 스크립트·README 를 둔다. 빌드 산출물(`build/`)은 올리지 않는다.
 

@@ -36,26 +36,35 @@ namespace LoadWatch
         [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr icon);
         const string Prefs = @"HKEY_CURRENT_USER\Software\LoadWatch";
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        static readonly Color Paper = Color.FromArgb(24, 30, 38), Ink = Color.FromArgb(241, 245, 249),
+        internal static readonly Color Paper = Color.FromArgb(24, 30, 38), Ink = Color.FromArgb(241, 245, 249),
             Muted = Color.FromArgb(177, 190, 204), Line = Color.FromArgb(55, 66, 78),
             Blue = Color.FromArgb(130, 185, 250);
         static readonly Color[] Levels = { Color.FromArgb(109, 221, 168), Color.FromArgb(255, 193, 98), Color.FromArgb(255, 126, 116) };
-        readonly Font body = new Font("Malgun Gothic", 10, GraphicsUnit.Pixel),
+        readonly Font body = new Font("Malgun Gothic", 11, GraphicsUnit.Pixel),
             text = new Font("Malgun Gothic", 12, GraphicsUnit.Pixel),
             title = new Font("Malgun Gothic", 21, FontStyle.Bold, GraphicsUnit.Pixel);
         readonly NotifyIcon tray = new NotifyIcon();
+        readonly LinkLabel showAll = new LinkLabel();
+        Details analysis;
+        const int PanelWidth = 404, CauseRows = 6, RowHeight = 22, RowTop = 276, TableEnd = RowTop + CauseRows * RowHeight + 34;
         readonly ContextMenuStrip menu = new ContextMenuStrip();
-        readonly Queue<Snapshot> history = new Queue<Snapshot>();
+        readonly Charts charts = new Charts();
         readonly Sampler sampler = new Sampler();
+        readonly ActivityLog activities = new ActivityLog();
         readonly BackgroundWorker worker = new BackgroundWorker();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-        ToolStripMenuItem visibleItem, detailItem, pinItem, passItem, startupItem, feedItem, dashboardItem;
+        ToolStripMenuItem visibleItem, detailItem, pinItem, passItem, startupItem, profileMenu, dashboardItem;
+        ProfileCatalog catalog;
+        Profile selected;
         Snapshot latest;
         string message = "첫 측정 중…";
         bool detail, passThrough, quitting;
-        volatile bool useFeed;
         float scale;
-        int iconLevel = -2;
+        int iconLevel = -2, iconCpu = -1;
+        Bitmap panelImage;
+        bool panelDirty = true, dragging;
+        Point dragOrigin, windowOrigin;
+        DateTime lastRecoveryNotice = DateTime.MinValue;
 
         static int Setting(string key, int fallback)
         {
@@ -70,15 +79,35 @@ namespace LoadWatch
             BackColor = Paper;
             ForeColor = Ink;
             DoubleBuffered = true;
-            FormBorderStyle = FormBorderStyle.FixedToolWindow;
+            FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             MaximizeBox = MinimizeBox = ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
             using (var g = CreateGraphics()) scale = g.DpiX / 96f;
             detail = Setting("Details", 1) != 0;
-            useFeed = Setting("PcMonitor", 1) != 0;
+            catalog = ProfileCatalog.Read();
+            activities.Restore();
+            string saved = Registry.GetValue(Prefs, "Profile", null) as string;
+            int legacy = Setting("PcMonitor", -1);
+            string previous = null;
+            if (saved == null && legacy == -1 && File.Exists(State.FilePath))
+            {
+                try { previous = State.Read(); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            string id = ProfileCatalog.InitialId(saved, legacy, previous);
+            catalog.Items.TryGetValue(id, out selected);
+            if (saved == null) Registry.SetValue(Prefs, "Profile", id);
             TopMost = Setting("TopMost", 1) != 0;
             SetPassThrough(Setting("ClickThrough", 0) != 0);
+            showAll.LinkColor = showAll.VisitedLinkColor = Blue;
+            showAll.ActiveLinkColor = Ink;
+            showAll.LinkBehavior = LinkBehavior.HoverUnderline;
+            showAll.TextAlign = ContentAlignment.MiddleRight;
+            showAll.Font = new Font("Malgun Gothic", 8.25f, GraphicsUnit.Point);
+            showAll.LinkClicked += delegate { ShowAnalysis(); };
+            Controls.Add(showAll);
             ResizePanel();
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(Setting("Left", area.Right - Width - 16), Setting("Top", area.Bottom - Height - 16));
@@ -94,22 +123,65 @@ namespace LoadWatch
             tray.Visible = true;
             SystemEvents.DisplaySettingsChanged += DisplayChanged;
             worker.DoWork += delegate(object sender, DoWorkEventArgs e) {
-                Snapshot sample = sampler.Next(useFeed);
-                if (sample != null) State.Save(sample);
+                Snapshot sample = sampler.Next();
+                if (sample != null)
+                {
+                    var profile = (Profile)e.Argument;
+                    if (profile != null) profile.Attach(sample, sampler.ByName);
+                    activities.Record(sample, Stamp(sample.updatedAt));
+                    State.Save(sample);
+                }
+                else activities.ResetBaseline();
                 e.Result = sample;
             };
             worker.RunWorkerCompleted += Sampled;
-            timer.Tick += delegate { if (!worker.IsBusy) worker.RunWorkerAsync(); };
-            Shown += delegate { worker.RunWorkerAsync(); timer.Interval = 1000; timer.Start(); };
+            timer.Tick += delegate { if (!worker.IsBusy) worker.RunWorkerAsync(selected); };
+            Shown += delegate { worker.RunWorkerAsync(selected); timer.Interval = 1000; timer.Start(); };
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override void WndProc(ref Message m)
+        {
+            // Keep keyboard input with the user's application while the panel is moved or clicked.
+            if (m.Msg == 0x21) { m.Result = new IntPtr(3); return; } // WM_MOUSEACTIVATE / MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || passThrough) return;
+            dragOrigin = PointToScreen(e.Location); windowOrigin = Location; dragging = false;
+            Capture = true;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (!Capture || e.Button != MouseButtons.Left) return;
+            Point now = PointToScreen(e.Location);
+            var delta = new Size(now.X - dragOrigin.X, now.Y - dragOrigin.Y);
+            var threshold = SystemInformation.DragSize;
+            if (!dragging && Math.Abs(delta.Width) < threshold.Width / 2 && Math.Abs(delta.Height) < threshold.Height / 2) return;
+            dragging = true;
+            Location = windowOrigin + delta;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button != MouseButtons.Left) return;
+            Capture = false;
+            if (dragging) { FitScreen(); RememberPosition(); dragging = false; }
+        }
 
         protected override CreateParams CreateParams
         {
             get
             {
                 var p = base.CreateParams;
+                p.ExStyle |= 0x80; // WS_EX_TOOLWINDOW: overlay stays out of Alt+Tab.
                 if (passThrough) p.ExStyle |= 0x20 | 0x08000000; // WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
                 return p;
             }
@@ -127,6 +199,7 @@ namespace LoadWatch
         {
             visibleItem = (ToolStripMenuItem)menu.Items.Add("오버레이 표시", null, delegate { ToggleVisible(); });
             detailItem = (ToolStripMenuItem)menu.Items.Add("원인별 상세 보기", null, delegate { ToggleDetail(); });
+            menu.Items.Add("부하 분석 열기", null, delegate { ShowAnalysis(); });
             pinItem = (ToolStripMenuItem)menu.Items.Add("항상 위에 표시", null, delegate {
                 TopMost = !TopMost;
                 Registry.SetValue(Prefs, "TopMost", TopMost ? 1 : 0);
@@ -140,12 +213,10 @@ namespace LoadWatch
                 Location = new Point(a.Right - Width - 16, a.Bottom - Height - 16);
                 FitScreen(); RememberPosition(); Show();
             });
-            feedItem = (ToolStripMenuItem)menu.Items.Add("WSL pc-monitor 연동", null, delegate {
-                useFeed = !useFeed;
-                Registry.SetValue(Prefs, "PcMonitor", useFeed ? 1 : 0);
-            });
-            dashboardItem = (ToolStripMenuItem)menu.Items.Add("pc-monitor 대시보드 열기", null,
-                delegate { Process.Start(new ProcessStartInfo(PcMonitor.Dashboard) { UseShellExecute = true }); });
+            profileMenu = (ToolStripMenuItem)menu.Items.Add("관심 작업");
+            BuildProfileMenu();
+            dashboardItem = (ToolStripMenuItem)menu.Items.Add("프로필 대시보드 열기", null,
+                delegate { if (selected != null && selected.dashboard != null) Open(selected.dashboard); });
             menu.Items.Add(new ToolStripSeparator());
             startupItem = (ToolStripMenuItem)menu.Items.Add("로그인 시 시작", null, delegate {
                 using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
@@ -160,19 +231,80 @@ namespace LoadWatch
                 detailItem.Checked = detail;
                 pinItem.Checked = TopMost;
                 passItem.Checked = passThrough;
-                feedItem.Checked = useFeed;
-                dashboardItem.Enabled = useFeed && latest != null && latest.pcMonitor != null;
+                dashboardItem.Visible = selected != null && selected.dashboard != null;
                 startupItem.Checked = Registry.GetValue(@"HKEY_CURRENT_USER\" + RunKey, "LoadWatch", null) != null;
             };
         }
 
-        void ResizePanel() { ClientSize = new Size((int)Math.Ceiling(324 * scale), (int)Math.Ceiling((detail ? 358 : 158) * scale)); }
+        void Open(string target)
+        {
+            try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); }
+            catch (Win32Exception ex) { MessageBox.Show(this, ex.Message, Text); }
+        }
+
+        void BuildProfileMenu()
+        {
+            while (profileMenu.DropDownItems.Count > 0) profileMenu.DropDownItems[0].Dispose();
+            AddProfileChoice(null);
+            foreach (var p in catalog.Items.Values.OrderBy(p => p.name)) AddProfileChoice(p);
+            profileMenu.DropDownItems.Add(new ToolStripSeparator());
+            profileMenu.DropDownItems.Add("프로필 폴더 열기", null, delegate {
+                Directory.CreateDirectory(ProfileCatalog.UserFolder);
+                Open(ProfileCatalog.UserFolder);
+            });
+            profileMenu.DropDownItems.Add("프로필 다시 읽기", null, delegate {
+                catalog = ProfileCatalog.Read();
+                var saved = Registry.GetValue(Prefs, "Profile", "") as string;
+                catalog.Items.TryGetValue(saved ?? "", out selected);
+                BuildProfileMenu(); ResizePanel(); FitScreen(); RedrawPanel();
+            });
+            if (catalog.Errors.Count > 0)
+                profileMenu.DropDownItems.Add("프로필 오류 보기", null, delegate {
+                    MessageBox.Show(this, String.Join(Environment.NewLine, catalog.Errors), "프로필 오류");
+                });
+        }
+
+        void AddProfileChoice(Profile profile)
+        {
+            var item = new ToolStripMenuItem(profile == null ? "기본 모니터" : profile.name);
+            item.Checked = profile == selected;
+            item.Click += delegate {
+                selected = profile;
+                Registry.SetValue(Prefs, "Profile", profile == null ? "" : profile.Id);
+                foreach (var choice in profileMenu.DropDownItems.OfType<ToolStripMenuItem>())
+                    choice.Checked = choice == item;
+                if (profile != null && !detail) ToggleDetail();
+                else { ResizePanel(); FitScreen(); RedrawPanel(); }
+            };
+            profileMenu.DropDownItems.Add(item);
+        }
+
+        void ResizePanel()
+        {
+            int height = 158;
+            if (detail)
+            {
+                height = TableEnd;
+                if (selected != null)
+                    height += 36 + (selected.ProcessNames.Count > 0 ? 23 : 0) + (selected.fields.Length + 1) / 2 * 23;
+            }
+            ClientSize = new Size((int)Math.Ceiling(PanelWidth * scale), (int)Math.Ceiling(height * scale));
+            showAll.SetBounds((int)(231 * scale), (int)((TableEnd - 31) * scale), (int)(157 * scale), (int)(24 * scale));
+            showAll.Visible = detail && latest != null;
+        }
+        void ShowAnalysis()
+        {
+            if (analysis == null || analysis.IsDisposed) analysis = new Details();
+            if (latest != null) analysis.UpdateSample(latest, charts.Frames);
+            if (!analysis.Visible) analysis.Show();
+            analysis.Activate();
+        }
         void ToggleVisible() { if (Visible) Hide(); else { FitScreen(); Show(); } }
         void ToggleDetail()
         {
             detail = !detail;
             Registry.SetValue(Prefs, "Details", detail ? 1 : 0);
-            ResizePanel(); FitScreen(); Invalidate();
+            ResizePanel(); FitScreen(); RedrawPanel();
         }
         void FitScreen()
         {
@@ -183,18 +315,30 @@ namespace LoadWatch
         void RememberPosition() { Registry.SetValue(Prefs, "Left", Left); Registry.SetValue(Prefs, "Top", Top); }
         void DisplayChanged(object sender, EventArgs e) { if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)FitScreen); }
 
-        void SetIcon(int level)
+        void SetIcon(int level, int cpu = -1)
         {
-            if (level == iconLevel) return;
+            if (level == iconLevel && cpu == iconCpu) return;
             iconLevel = level;
+            iconCpu = cpu;
             using (var bmp = new Bitmap(32, 32))
             using (var g = Graphics.FromImage(bmp))
             using (var brush = new SolidBrush(level < 0 ? Muted : Levels[level]))
             using (var pen = new Pen(Paper, 3))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(brush, 1, 1, 30, 30);
-                g.DrawLines(pen, new Point[] { new Point(5,18), new Point(10,18), new Point(14,10), new Point(18,22), new Point(22,15), new Point(27,15) });
+                if (cpu < 0)
+                {
+                    g.FillEllipse(brush, 1, 1, 30, 30);
+                    g.DrawLines(pen, new Point[] { new Point(5,18), new Point(10,18), new Point(14,10), new Point(18,22), new Point(22,15), new Point(27,15) });
+                }
+                else
+                {
+                    g.FillRectangle(brush, 0, 2, 32, 28);
+                    using (var digits = new Font("Segoe UI", cpu == 100 ? 15 : 21, FontStyle.Bold, GraphicsUnit.Pixel))
+                    using (var ink = new SolidBrush(Paper))
+                    using (var centered = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                        g.DrawString(cpu.ToString(), digits, ink, new RectangleF(-1, -1, 34, 33), centered);
+                }
                 IntPtr handle = bmp.GetHicon();
                 Icon old = tray.Icon;
                 using (var borrowed = Icon.FromHandle(handle)) tray.Icon = (Icon)borrowed.Clone();
@@ -209,29 +353,40 @@ namespace LoadWatch
             if (e.Error != null || e.Result == null)
             {
                 latest = null;
-                history.Clear();
+                showAll.Visible = false;
+                charts.Clear();
                 message = e.Error == null ? "첫 측정 중…" : "측정 실패 · 다시 측정 중";
                 tray.Text = "LoadWatch · " + message;
                 SetIcon(-1);
-                Invalidate();
+                if (analysis != null && !analysis.IsDisposed) analysis.Waiting(message);
+                RedrawPanel();
                 return;
             }
             var s = (Snapshot)e.Result;
             if (latest != null && latest.level != s.level)
-                tray.ShowBalloonTip(3500, "LoadWatch · " + s.levelName, s.advice + " · " + s.reason, ToolTipIcon.Info);
+            {
+                bool recovery = s.level < latest.level;
+                if (!recovery || DateTime.UtcNow - lastRecoveryNotice >= TimeSpan.FromMinutes(1))
+                {
+                    tray.ShowBalloonTip(3500, "LoadWatch · " + s.levelName, s.advice + " · " + s.reason, ToolTipIcon.Info);
+                    if (recovery) lastRecoveryNotice = DateTime.UtcNow;
+                }
+            }
             latest = s;
-            history.Enqueue(s);
-            DateTime cutoff = DateTime.UtcNow.AddMinutes(-3);
-            while (history.Count > 0 && Stamp(history.Peek()) < cutoff) history.Dequeue();
+            charts.Add(s);
+            if (analysis != null && !analysis.IsDisposed && analysis.Visible && analysis.WindowState != FormWindowState.Minimized)
+                analysis.UpdateSample(s, charts.Frames);
+            showAll.Text = String.Format("전체 {0}개 보기 ›", s.groups.Count);
+            showAll.Visible = detail;
             timer.Interval = 5000;
-            SetIcon(s.level);
+            SetIcon(s.level, (int)Math.Round(s.cpuNow));
             tray.Text = String.Format("LoadWatch · {0} · CPU {1:F0}% · 메모리 {2:F0}%", s.levelName, s.cpuNow, s.memUsedGB / s.memTotalGB * 100);
             AccessibilityNotifyClients(AccessibleEvents.NameChange, -1);
             AccessibleDescription = tray.Text + " · " + s.reason;
-            Invalidate();
+            RedrawPanel();
         }
 
-        static DateTime Stamp(Snapshot s) { return System.Xml.XmlConvert.ToDateTime(s.updatedAt, System.Xml.XmlDateTimeSerializationMode.Utc); }
+        internal static DateTime Stamp(string date) { return System.Xml.XmlConvert.ToDateTime(date, System.Xml.XmlDateTimeSerializationMode.Utc); }
 
         void Label(Graphics g, string value, Font font, Color color, int x, int y, int width, bool right)
         {
@@ -241,62 +396,112 @@ namespace LoadWatch
                 g.DrawString(value, font, brush, new RectangleF(x, y, width, font.Height + 5), format);
         }
 
+        void RedrawPanel()
+        {
+            panelDirty = true;
+            if (Visible) Invalidate();
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
+            if (panelImage == null || panelImage.Size != ClientSize)
+            {
+                if (panelImage != null) panelImage.Dispose();
+                panelImage = new Bitmap(ClientSize.Width, ClientSize.Height); panelDirty = true;
+            }
+            if (panelDirty)
+            {
+                using (var g = Graphics.FromImage(panelImage)) DrawPanel(g);
+                panelDirty = false;
+            }
+            e.Graphics.DrawImageUnscaled(panelImage, 0, 0);
+        }
+
+        void DrawPanel(Graphics g)
+        {
+            g.Clear(Paper);
             g.ScaleTransform(scale, scale);
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             var s = latest;
             if (s == null) { Label(g, message, title, Muted, 16, 16, 295, false); return; }
             Color accent = Levels[s.level];
             Label(g, s.levelName, title, accent, 14, 7, 90, false);
-            Label(g, s.advice, text, Ink, 103, 15, 205, true);
-            Label(g, s.reason, text, Muted, 15, 39, 295, false);
-            Label(g, String.Format("CPU  {0:F0}%", s.cpuNow), text, Ink, 15, 69, 125, false);
-            Label(g, String.Format("최근 3분   ·   30초 평균 {0:F0}%", s.cpu30s), body, Muted, 135, 72, 173, true);
-            using (var line = new Pen(Line)) g.DrawLine(line, 16, 117, 308, 117);
-            double end = Stamp(s).Ticks;
-            var points = history.Select(p => new PointF(308 - (float)((end - Stamp(p).Ticks) / TimeSpan.TicksPerSecond / 180 * 292),
-                116 - (float)p.cpuNow * 0.29f)).ToArray();
-            if (points.Length > 1) using (var pen = new Pen(Blue, 1.8f)) g.DrawLines(pen, points);
-            using (var dot = new SolidBrush(Blue)) g.FillEllipse(dot, 306, points[points.Length - 1].Y - 2, 4, 4);
-            Label(g, "메모리", text, Muted, 15, 128, 80, false);
-            Label(g, String.Format("{0:F1} / {1:F1} GB", s.memUsedGB, s.memTotalGB), text, Ink, 100, 128, 208, true);
-            if (!detail) return;
-            using (var pen = new Pen(Line)) { g.DrawLine(pen, 16, 158, 308, 158); g.DrawLine(pen, 16, 269, 308, 269); }
-            Label(g, "부하 원인", text, Ink, 15, 169, 150, false);
-            Label(g, "CPU", body, Muted, 165, 172, 59, true);
-            Label(g, "메모리", body, Muted, 230, 172, 78, true);
-            int y = 192;
-            foreach (var row in s.groups.Take(3))
+            Label(g, s.advice, text, Ink, 103, 15, 285, true);
+            Label(g, s.reason, text, Muted, 15, 39, 373, false);
+            string arrow = s.trend == "상승" ? " ↑" : s.trend == "하락" ? " ↓" : "";
+            Label(g, String.Format("CPU  {0:F0}%{1}", s.cpuNow, arrow), text, Ink, 15, 69, 125, false);
+            Label(g, String.Format("메모리  {0:F0}%   ·   {1:F1} / {2:F1} GB", 100*s.memUsedGB/s.memTotalGB, s.memUsedGB, s.memTotalGB),
+                text, Ink, 130, 69, 258, true);
+            if (!detail)
             {
-                Label(g, row.label, text, Ink, 15, y, 152, false);
-                Label(g, String.Format("{0:F1}%", row.cpu), text, Blue, 165, y, 59, true);
-                Label(g, row.processes == 0 ? "—" : String.Format("{0:F1} GB", row.memoryGB), text, Muted, 230, y, 78, true);
-                y += 23;
-            }
-            Label(g, "WSL  /  pc-monitor", text, Ink, 15, 279, 180, false);
-            if (s.pcMonitor == null)
-            {
-                Label(g, useFeed ? "수집기 연결 없음" : "연동 꺼짐", text, Muted, 175, 279, 133, true);
+                Label(g, "최근 " + Charts.Duration(charts.Window(180)) + " CPU", body, Muted, 15, 96, 155, false);
+                Label(g, String.Format("30초 평균 {0:F0}%", s.cpu30s), body, Muted, 180, 96, 208, true);
+                charts.DrawArea(g, new RectangleF(16, 118, 372, 26), null, true, s.level == 0 ? Blue : accent);
                 return;
             }
-            Label(g, "STT " + Service(s, "svc.stt.up") + "  ·  봇 " + Service(s, "svc.bot.up"), body, Muted, 158, 282, 150, true);
-            Label(g, "GPU  " + Metric(s, "gpu.util", "%") + "     VRAM  " + Metric(s, "gpu.vram_pct", "%"), text, Ink, 15, 306, 293, false);
-            Label(g, "STT 세션  " + Metric(s, "stt.sessions", "") + " / " + Metric(s, "stt.max_sessions", "") +
-                "     지연 p95  " + Metric(s, "stt.lag_p95_ms", " ms"), text, Ink, 15, 329, 293, false);
-        }
-
-        static string Service(Snapshot s, string key)
-        {
-            double value;
-            return s.pcMonitor.TryGetValue(key, out value) ? (value == 1 ? "실행" : "중지") : "—";
-        }
-        static string Metric(Snapshot s, string key, string unit)
-        {
-            double value;
-            return s.pcMonitor.TryGetValue(key, out value) ? value.ToString("0") + unit : "—";
+            int span = charts.Window(600);
+            Label(g, "원인별 CPU  ·  최근 " + Charts.Duration(span), body, Muted, 15, 96, 225, false);
+            Label(g, "━  메모리", body, Ink, 281, 96, 107, true);
+            var plot = new RectangleF(49, 120, 339, 57);
+            charts.DrawStack(g, plot);
+            foreach (int v in new[] { 100, 80, 55 })
+                Label(g, v + "%", body, Muted, 5, (int)Charts.HeightAt(plot, v) - 8, 39, true);
+            Label(g, Charts.Duration(span) + " 전", body, Muted, 48, 180, 75, false);
+            Label(g, Charts.Duration(span / 2), body, Muted, 209, 180, 66, false);
+            Label(g, "지금", body, Muted, 328, 180, 60, true);
+            for (int i = 0; i < charts.Leaders.Length + 2; i++)
+            {
+                bool named = i < charts.Leaders.Length;
+                string name = named ? charts.Leaders[i] : i == charts.Leaders.Length ? "그 밖의 그룹" : "미귀속";
+                Color color = named ? charts.GroupColor(name) : i == charts.Leaders.Length ? Charts.Other : Charts.Residual;
+                int x = 16 + i % 3 * 126, top = 201 + i / 3 * 18;
+                using (var marker = new SolidBrush(color)) g.FillRectangle(marker, x, top + 6, 7, 7);
+                Label(g, name, body, Muted, x + 11, top, 110, false);
+            }
+            using (var pen = new Pen(Line)) g.DrawLine(pen, 16, 245, 388, 245);
+            Label(g, "부하 원인", body, Muted, 15, 253, 145, false);
+            Label(g, "CPU 추이", body, Muted, 170, 253, 85, false);
+            Label(g, "CPU", body, Muted, 260, 253, 51, true);
+            Label(g, "메모리", body, Muted, 318, 253, 70, true);
+            int y = RowTop;
+            foreach (var row in s.groups.Take(CauseRows))
+            {
+                var color = charts.GroupColor(row.label);
+                using (var marker = new SolidBrush(color)) g.FillEllipse(marker, 16, y + 6, 6, 6);
+                Label(g, row.label, text, Ink, 25, y, 142, false);
+                charts.DrawArea(g, new RectangleF(171, y + 3, 80, 13), row.label, false, color);
+                Label(g, String.Format("{0:F1}%", row.cpu), text, Ink, 260, y, 51, true);
+                Label(g, row.MemoryText(), text, Muted, 318, y, 70, true);
+                y += RowHeight;
+            }
+            Label(g, String.Format("미귀속 CPU   {0:F1}%p", s.unattributedCpu), body, Muted, 15, TableEnd - 26, 148, false);
+            if (selected == null) return;
+            using (var pen = new Pen(Line)) g.DrawLine(pen, 16, TableEnd, 388, TableEnd);
+            Label(g, selected.name, body, Muted, 15, TableEnd + 10, 190, false);
+            var focus = s.focus;
+            if (focus == null || focus.id != selected.Id)
+            {
+                Label(g, "측정 중…", body, Muted, 285, TableEnd + 10, 103, true);
+                return;
+            }
+            if (selected.endpoint != null && focus.metrics == null)
+                Label(g, "수집기 연결 없음", body, Muted, 275, TableEnd + 10, 113, true);
+            y = TableEnd + 33;
+            if (focus.processes != null)
+            {
+                var p = focus.processes;
+                Label(g, String.Format("프로세스 {0}개     CPU {1:F1}%     메모리 {2:F1} GB",
+                    p.processes, p.cpu, p.memoryGB), text, Ink, 15, y, 293, false);
+                y += 23;
+            }
+            for (int i = 0; i < selected.fields.Length; i++)
+            {
+                var field = selected.fields[i];
+                int x = 15 + i % 2 * 193, top = y + i / 2 * 23;
+                Label(g, field.label, text, Muted, x, top, 102, false);
+                Label(g, field.Display(focus.metrics), text, Ink, x + 101, top, 79, true);
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -314,6 +519,9 @@ namespace LoadWatch
             tray.Visible = false;
             Icon icon = tray.Icon;
             tray.Dispose();
+            if (analysis != null) analysis.Dispose();
+            if (panelImage != null) panelImage.Dispose();
+            showAll.Font.Dispose();
             if (icon != null) icon.Dispose();
             timer.Dispose();
             if (!worker.IsBusy) sampler.Dispose();

@@ -1,0 +1,5 @@
+{
+  "name": "AI 에이전트",
+  "processes": ["claude", "codex", "codex-cli"],
+  "trackProcessCount": true
+}

@@ -13,14 +13,36 @@ namespace LoadWatch
         public string label;
         public double cpu, memoryGB;
         public int processes;
+
+        internal string MemoryText()
+        {
+            return memoryGB < 1 ? String.Format("{0:F0} MB", memoryGB * 1024) : String.Format("{0:F1} GB", memoryGB);
+        }
+    }
+
+    public class Focus
+    {
+        public string id, name;
+        public Group processes;
+        public Dictionary<string, double> metrics;
+        internal Dictionary<string, double> Tracked = new Dictionary<string, double>();
+    }
+
+    public class LoadEvent
+    {
+        public string at, text;
     }
 
     public class Snapshot
     {
-        public string updatedAt, levelName, advice, reason, memoryPressure;
+        public string updatedAt, levelName, advice, reason, memoryPressure, trend;
         public int level, cores;
         public double cpuNow, cpu30s, memTotalGB, memUsedGB;
         public List<Group> groups;
+        public Focus focus;
+        public List<LoadEvent> events;
+        public double unattributedCpu;
+        public string processSource;
         public Dictionary<string, double> pcMonitor;
     }
 
@@ -32,7 +54,7 @@ namespace LoadWatch
         internal static readonly string InstanceName = @"Local\LoadWatch.Tray." +
             System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
         internal static readonly string[] Names = { "여유", "빠듯", "과부하" };
-        internal static readonly string[] Advice = { "새 세션 가능", "새 세션 보류", "새 세션 금지" };
+        internal static readonly string[] Advice = { "새 작업 가능", "새 작업 보류", "새 작업 자제" };
 
         internal static void Save(Snapshot sample)
         {
