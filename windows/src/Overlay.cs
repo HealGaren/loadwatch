@@ -59,11 +59,17 @@ namespace LoadWatch
         Snapshot latest;
         string message = "첫 측정 중…";
         bool detail, passThrough, quitting;
-        float scale;
+        const int MinZoom = 50, MaxZoom = 150;
+        float dpiScale;
+        int zoom;
+        float scale { get { return dpiScale * zoom / 100f; } }
+        Font linkFont;
         int iconLevel = -2, iconCpu = -1;
         Bitmap panelImage;
-        bool panelDirty = true, dragging;
+        bool panelDirty = true, dragging, resizing, positioned;
         Point dragOrigin, windowOrigin;
+        Size originalSize;
+        int originalZoom;
         DateTime lastRecoveryNotice = DateTime.MinValue;
 
         static int Setting(string key, int fallback)
@@ -83,7 +89,8 @@ namespace LoadWatch
             StartPosition = FormStartPosition.Manual;
             MaximizeBox = MinimizeBox = ShowInTaskbar = false;
             AutoScaleMode = AutoScaleMode.None;
-            using (var g = CreateGraphics()) scale = g.DpiX / 96f;
+            using (var g = CreateGraphics()) dpiScale = g.DpiX / 96f;
+            zoom = Math.Max(MinZoom, Math.Min(MaxZoom, Setting("ZoomPercent", 100)));
             detail = Setting("Details", 1) != 0;
             catalog = ProfileCatalog.Read();
             activities.Restore();
@@ -105,19 +112,21 @@ namespace LoadWatch
             showAll.ActiveLinkColor = Ink;
             showAll.LinkBehavior = LinkBehavior.HoverUnderline;
             showAll.TextAlign = ContentAlignment.MiddleRight;
-            showAll.Font = new Font("Malgun Gothic", 8.25f, GraphicsUnit.Point);
+            UpdateLinkFont();
             showAll.LinkClicked += delegate { ShowAnalysis(); };
             Controls.Add(showAll);
             ResizePanel();
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(Setting("Left", area.Right - Width - 16), Setting("Top", area.Bottom - Height - 16));
-            FitScreen();
-            ResizeEnd += delegate { RememberPosition(); };
+            EnsureOnScreen();
+            positioned = true;
             BuildMenu();
             ContextMenuStrip = menu;
             tray.ContextMenuStrip = menu;
             tray.MouseClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleVisible(); };
-            MouseDoubleClick += delegate(object sender, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ToggleDetail(); };
+            MouseDoubleClick += delegate(object sender, MouseEventArgs e) {
+                if (e.Button == MouseButtons.Left && !OnGrip(e.Location)) ToggleDetail();
+            };
             SetIcon(-1);
             tray.Text = "LoadWatch · 첫 측정 중";
             tray.Visible = true;
@@ -153,19 +162,30 @@ namespace LoadWatch
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left || passThrough) return;
             dragOrigin = PointToScreen(e.Location); windowOrigin = Location; dragging = false;
+            resizing = OnGrip(e.Location);
+            originalSize = ClientSize; originalZoom = zoom;
             Capture = true;
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (!Capture || e.Button != MouseButtons.Left) return;
+            if (!Capture || e.Button != MouseButtons.Left)
+            {
+                Cursor = OnGrip(e.Location) ? Cursors.SizeNWSE : Cursors.Default;
+                return;
+            }
             Point now = PointToScreen(e.Location);
             var delta = new Size(now.X - dragOrigin.X, now.Y - dragOrigin.Y);
             var threshold = SystemInformation.DragSize;
             if (!dragging && Math.Abs(delta.Width) < threshold.Width / 2 && Math.Abs(delta.Height) < threshold.Height / 2) return;
             dragging = true;
-            Location = windowOrigin + delta;
+            if (resizing)
+            {
+                double dx = delta.Width / (double)originalSize.Width, dy = delta.Height / (double)originalSize.Height;
+                SetZoom((int)Math.Round(originalZoom * (1 + (Math.Abs(dx) >= Math.Abs(dy) ? dx : dy))));
+            }
+            else Location = windowOrigin + delta;
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -173,7 +193,35 @@ namespace LoadWatch
             base.OnMouseUp(e);
             if (e.Button != MouseButtons.Left) return;
             Capture = false;
-            if (dragging) { FitScreen(); RememberPosition(); dragging = false; }
+            if (dragging)
+            {
+                if (resizing) Registry.SetValue(Prefs, "ZoomPercent", zoom);
+                EnsureOnScreen(); RememberPosition();
+            }
+            resizing = dragging = false;
+            Cursor = OnGrip(e.Location) ? Cursors.SizeNWSE : Cursors.Default;
+        }
+
+        bool OnGrip(Point point)
+        {
+            int side = (int)Math.Ceiling(16 * dpiScale);
+            return ClientRectangle.Contains(point) && point.X >= ClientSize.Width - side && point.Y >= ClientSize.Height - side;
+        }
+
+        void UpdateLinkFont()
+        {
+            var old = linkFont;
+            linkFont = new Font("Malgun Gothic", 8.25f * zoom / 100, GraphicsUnit.Point);
+            showAll.Font = linkFont;
+            if (old != null) old.Dispose();
+        }
+
+        void SetZoom(int requested)
+        {
+            int next = Math.Max(MinZoom, Math.Min(MaxZoom, requested));
+            if (next == zoom) return;
+            zoom = next;
+            UpdateLinkFont(); ResizePanel(); RedrawPanel();
         }
 
         protected override CreateParams CreateParams
@@ -199,6 +247,16 @@ namespace LoadWatch
         {
             visibleItem = (ToolStripMenuItem)menu.Items.Add("오버레이 표시", null, delegate { ToggleVisible(); });
             detailItem = (ToolStripMenuItem)menu.Items.Add("원인별 상세 보기", null, delegate { ToggleDetail(); });
+            var sizeMenu = (ToolStripMenuItem)menu.Items.Add("오버레이 크기");
+            foreach (int percent in new[] { MinZoom, 65, 75, 85, 100, 125, MaxZoom })
+            {
+                var item = (ToolStripMenuItem)sizeMenu.DropDownItems.Add(percent + "%", null, delegate {
+                    SetZoom(percent);
+                    Registry.SetValue(Prefs, "ZoomPercent", zoom);
+                    EnsureOnScreen();
+                });
+                item.Tag = percent;
+            }
             menu.Items.Add("부하 분석 열기", null, delegate { ShowAnalysis(); });
             pinItem = (ToolStripMenuItem)menu.Items.Add("항상 위에 표시", null, delegate {
                 TopMost = !TopMost;
@@ -209,9 +267,7 @@ namespace LoadWatch
                 Registry.SetValue(Prefs, "ClickThrough", passThrough ? 1 : 0);
             });
             menu.Items.Add("주 모니터로 이동", null, delegate {
-                var a = Screen.PrimaryScreen.WorkingArea;
-                Location = new Point(a.Right - Width - 16, a.Bottom - Height - 16);
-                FitScreen(); RememberPosition(); Show();
+                MoveToPrimary(); Show();
             });
             profileMenu = (ToolStripMenuItem)menu.Items.Add("관심 작업");
             BuildProfileMenu();
@@ -228,6 +284,8 @@ namespace LoadWatch
             menu.Items.Add("종료", null, delegate { quitting = true; Close(); });
             menu.Opening += delegate {
                 visibleItem.Checked = Visible;
+                sizeMenu.Text = "오버레이 크기 (" + zoom + "%)";
+                foreach (ToolStripMenuItem item in sizeMenu.DropDownItems) item.Checked = (int)item.Tag == zoom;
                 detailItem.Checked = detail;
                 pinItem.Checked = TopMost;
                 passItem.Checked = passThrough;
@@ -256,7 +314,7 @@ namespace LoadWatch
                 catalog = ProfileCatalog.Read();
                 var saved = Registry.GetValue(Prefs, "Profile", "") as string;
                 catalog.Items.TryGetValue(saved ?? "", out selected);
-                BuildProfileMenu(); ResizePanel(); FitScreen(); RedrawPanel();
+                BuildProfileMenu(); ResizePanel(); EnsureOnScreen(); RedrawPanel();
             });
             if (catalog.Errors.Count > 0)
                 profileMenu.DropDownItems.Add("프로필 오류 보기", null, delegate {
@@ -274,7 +332,7 @@ namespace LoadWatch
                 foreach (var choice in profileMenu.DropDownItems.OfType<ToolStripMenuItem>())
                     choice.Checked = choice == item;
                 if (profile != null && !detail) ToggleDetail();
-                else { ResizePanel(); FitScreen(); RedrawPanel(); }
+                else { ResizePanel(); EnsureOnScreen(); RedrawPanel(); }
             };
             profileMenu.DropDownItems.Add(item);
         }
@@ -288,7 +346,18 @@ namespace LoadWatch
                 if (selected != null)
                     height += 36 + (selected.ProcessNames.Count > 0 ? 23 : 0) + (selected.fields.Length + 1) / 2 * 23;
             }
+            Rectangle before = Bounds;
             ClientSize = new Size((int)Math.Ceiling(PanelWidth * scale), (int)Math.Ceiling(height * scale));
+            // Shrinking a panel parked past the left or top edge can hide its last visible part.
+            // Keep that edge in reach without jumping to another monitor.
+            if (positioned && !resizing && !Screen.AllScreens.Any(screen => screen.Bounds.IntersectsWith(Bounds)))
+            {
+                Rectangle screen = Screen.FromRectangle(before).Bounds;
+                if (screen.IntersectsWith(before))
+                    Location = new Point(Right <= screen.Left ? before.Right - Width : Left,
+                        Bottom <= screen.Top ? before.Bottom - Height : Top);
+                if (Location != before.Location) RememberPosition();
+            }
             showAll.SetBounds((int)(231 * scale), (int)((TableEnd - 31) * scale), (int)(157 * scale), (int)(24 * scale));
             showAll.Visible = detail && latest != null;
         }
@@ -299,21 +368,25 @@ namespace LoadWatch
             if (!analysis.Visible) analysis.Show();
             analysis.Activate();
         }
-        void ToggleVisible() { if (Visible) Hide(); else { FitScreen(); Show(); } }
+        void ToggleVisible() { if (Visible) Hide(); else { EnsureOnScreen(); Show(); } }
         void ToggleDetail()
         {
             detail = !detail;
             Registry.SetValue(Prefs, "Details", detail ? 1 : 0);
-            ResizePanel(); FitScreen(); RedrawPanel();
+            ResizePanel(); EnsureOnScreen(); RedrawPanel();
         }
-        void FitScreen()
+        void EnsureOnScreen()
         {
-            Rectangle area = Screen.FromRectangle(Bounds).WorkingArea;
-            Left = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
-            Top = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
+            if (!Screen.AllScreens.Any(screen => screen.Bounds.IntersectsWith(Bounds))) MoveToPrimary();
+        }
+        void MoveToPrimary()
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(Math.Max(area.Left, area.Right - Width - 16), Math.Max(area.Top, area.Bottom - Height - 16));
+            RememberPosition();
         }
         void RememberPosition() { Registry.SetValue(Prefs, "Left", Left); Registry.SetValue(Prefs, "Top", Top); }
-        void DisplayChanged(object sender, EventArgs e) { if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)FitScreen); }
+        void DisplayChanged(object sender, EventArgs e) { if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)EnsureOnScreen); }
 
         void SetIcon(int level, int cpu = -1)
         {
@@ -411,7 +484,14 @@ namespace LoadWatch
             }
             if (panelDirty)
             {
-                using (var g = Graphics.FromImage(panelImage)) DrawPanel(g);
+                using (var g = Graphics.FromImage(panelImage))
+                using (var pen = new Pen(Line, dpiScale))
+                {
+                    DrawPanel(g);
+                    g.ResetTransform();
+                    float x = panelImage.Width - 3 * dpiScale, y = panelImage.Height - 3 * dpiScale;
+                    for (int i = 4; i <= 10; i += 3) g.DrawLine(pen, x - i * dpiScale, y, x, y - i * dpiScale);
+                }
                 panelDirty = false;
             }
             e.Graphics.DrawImageUnscaled(panelImage, 0, 0);
@@ -521,7 +601,7 @@ namespace LoadWatch
             tray.Dispose();
             if (analysis != null) analysis.Dispose();
             if (panelImage != null) panelImage.Dispose();
-            showAll.Font.Dispose();
+            linkFont.Dispose();
             if (icon != null) icon.Dispose();
             timer.Dispose();
             if (!worker.IsBusy) sampler.Dispose();
